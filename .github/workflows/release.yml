@@ -1,0 +1,137 @@
+name: Release
+
+# A tag v<version> builds the setup program and publishes it as a GitHub
+# release. The file name carries no version, so that
+# releases/latest/download/rectwin-setup-x64.exe always points at the newest.
+#
+# Run by hand (workflow_dispatch) it builds and signs the same way and keeps
+# the files as artifacts, but publishes nothing: a way to try the signing
+# secret before a release depends on it.
+#
+# Installed copies update themselves from a release. They trust update.json
+# (the version and the SHA-256 of every download) only with update.json.sig,
+# an Ed25519 signature made here with the secret UPDATE_SIGNING_KEY. Its
+# public half is src/update.pub, compiled into the program.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.87"
+
+jobs:
+  build:
+    name: Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      # The tag has to be the version the program says it is.
+      - name: Check the version
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          version="$(cargo pkgid | sed 's/.*[#@]//')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $version"
+            exit 1
+          fi
+
+      - name: Lint
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup was not installed' }
+
+      - name: Setup program
+        shell: pwsh
+        run: ./installer/build.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            Cargo.toml
+            src/update.pub
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+
+      # What installed copies read to update themselves. A repository with a
+      # public key must sign: a release they would refuse must not go out.
+      - name: Update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -eu
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          files="$(jq -R -s 'split("\n") | map(select(length > 0) | split("  ") | {(.[1]): .[0]}) | add' dist/SHA256SUMS)"
+          jq -n -c --arg version "$version" --argjson files "$files" '{version: $version, files: $files}' > dist/update.json
+          cat dist/update.json
+          if [ ! -s src/update.pub ]; then
+            if [ -n "$UPDATE_SIGNING_KEY" ]; then
+              echo "::error::UPDATE_SIGNING_KEY is set, but src/update.pub is empty: the program would trust no update"
+              exit 1
+            fi
+            rm dist/update.json
+            echo "This build has **no update key**: installed copies will not update themselves." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::error::src/update.pub is set, but the secret UPDATE_SIGNING_KEY is not"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/update-key.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -rawin -inkey "$key" -in dist/update.json -out dist/update.json.sig
+          # The same check the program makes, with the key it carries.
+          openssl pkeyutl -verify -pubin -inkey src/update.pub -rawin -in dist/update.json -sigfile dist/update.json.sig
+          echo "update.json is signed, and the signature matches the key in the program." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create the release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "rectwin ${GITHUB_REF_NAME#v}" \
+            --generate-notes

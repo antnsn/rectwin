@@ -15,6 +15,9 @@ gap = 0
 # The sizes a snap shortcut walks through when pressed repeatedly.
 cycle = ["1/2", "2/3", "1/3"]
 
+# New versions: "auto" installs them, "notify" only tells you, "off" never looks.
+updates = "auto"
+
 # Shortcuts: "modifiers+key" = "action"
 #
 #   Modifiers  win, ctrl, alt, shift
@@ -46,9 +49,36 @@ cycle = ["1/2", "2/3", "1/3"]
 
 const MAX_GAP: i64 = 200;
 
+/// What to do about new versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Updates {
+    /// Install them.
+    Auto,
+    /// Only say that one exists.
+    Notify,
+    /// Never look.
+    Off,
+}
+
+impl Updates {
+    const NAMES: [(&str, Updates); 3] = [
+        ("auto", Updates::Auto),
+        ("notify", Updates::Notify),
+        ("off", Updates::Off),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(_, mode)| *mode == self)
+            .map_or("auto", |(name, _)| name)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub gap: i32,
+    pub updates: Updates,
     pub cycle: Vec<Fraction>,
     /// The index in this list is the hotkey id.
     pub keys: Vec<Hotkey>,
@@ -59,6 +89,7 @@ impl Config {
     pub const fn empty() -> Self {
         Self {
             gap: 0,
+            updates: Updates::Off,
             cycle: Vec::new(),
             keys: Vec::new(),
         }
@@ -113,6 +144,7 @@ fn parse_keys(value: &toml::Value) -> Result<Vec<Hotkey>, String> {
 pub fn parse(text: &str) -> Result<Config, String> {
     let doc: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let (mut gap, mut cycle, mut keys) = (0, None, None);
+    let mut updates = Updates::Auto;
     for (name, value) in &doc {
         match name.as_str() {
             "gap" => {
@@ -123,16 +155,24 @@ pub fn parse(text: &str) -> Result<Config, String> {
                     as i32;
             }
             "cycle" => cycle = Some(parse_cycle(value)?),
+            "updates" => {
+                updates = value
+                    .as_str()
+                    .and_then(|text| Updates::NAMES.iter().find(|(name, _)| *name == text))
+                    .map(|(_, mode)| *mode)
+                    .ok_or("`updates` must be \"auto\", \"notify\" or \"off\"")?;
+            }
             "keys" => keys = Some(parse_keys(value)?),
             other => {
                 return Err(format!(
-                    "unknown setting `{other}` (expected gap, cycle or [keys])"
+                    "unknown setting `{other}` (expected gap, cycle, updates or [keys])"
                 ));
             }
         }
     }
     Ok(Config {
         gap,
+        updates,
         cycle: cycle.unwrap_or_else(|| Fraction::CYCLE.to_vec()),
         // Only reached for user files: the built-in text has a [keys] table.
         keys: keys.unwrap_or_else(|| Config::default().keys),
@@ -215,6 +255,23 @@ mod tests {
     }
 
     #[test]
+    fn updates_setting() {
+        assert_eq!(Config::default().updates, Updates::Auto);
+        assert_eq!(parse("").unwrap().updates, Updates::Auto);
+        for (text, mode) in [
+            ("auto", Updates::Auto),
+            ("notify", Updates::Notify),
+            ("off", Updates::Off),
+        ] {
+            assert_eq!(
+                parse(&format!("updates = \"{text}\"")).unwrap().updates,
+                mode
+            );
+            assert_eq!(mode.name(), text);
+        }
+    }
+
+    #[test]
     fn empty_file_gives_the_defaults() {
         assert_eq!(parse("").unwrap(), Config::default());
         assert_eq!(parse("# only a comment\n").unwrap(), Config::default());
@@ -246,6 +303,8 @@ mod tests {
             ("gap = -1", "`gap` must be"),
             ("gap = 500", "`gap` must be"),
             ("gap = \"wide\"", "`gap` must be"),
+            ("updates = \"sometimes\"", "`updates` must be"),
+            ("updates = true", "`updates` must be"),
             ("cycle = []", "at least one size"),
             ("cycle = [\"half\"]", "bad size \"half\""),
             ("cycle = \"1/2\"", "must be a list"),

@@ -1,4 +1,4 @@
-# Builds dist\rectwin-<version>-x64-setup.exe.
+# Builds dist\rectwin-setup-x64.exe.
 #   pwsh installer\build.ps1
 # Needs Inno Setup 6:  winget install JRSoftware.InnoSetup
 
@@ -29,8 +29,8 @@ try {
     & $iscc /Q "/DAppVersion=$version" installer\rectwin.iss
     if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
 
-    $setup = Get-Item "dist\rectwin-$version-x64-setup.exe"
-    '{0}  ({1:N0} bytes)' -f $setup.FullName, $setup.Length
+    $setup = Get-Item "dist\rectwin-setup-x64.exe"
+    '{0}  {1}  ({2:N0} bytes)' -f $setup.FullName, $version, $setup.Length
 }
 finally {
     Pop-Location

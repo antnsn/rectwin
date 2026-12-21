@@ -9,13 +9,14 @@ One small exe that sits in the notification area.
 
 ## Install
 
-Run `rectwin-<version>-x64-setup.exe`. It installs per user (no admin prompt)
+Run `rectwin-setup-x64.exe` from the
+[latest release](https://github.com/antnsn/rectwin/releases/latest). It installs per user (no admin prompt)
 to `%LocalAppData%\Programs\rectwin`, adds a Start menu shortcut, optionally
 starts rectwin at sign-in, and registers an uninstaller under Settings > Apps.
 Running a newer setup upgrades in place: it closes the running rectwin and
 starts the new one.
 
-Silent: `rectwin-<version>-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES`
+Silent: `rectwin-setup-x64.exe /VERYSILENT /SUPPRESSMSGBOXES`
 (add `/TASKS=""` to skip autostart).
 
 Or without the installer: `cargo install --path . --locked`, then run `rectwin`.
@@ -43,6 +44,29 @@ the config if that is in your way.
 The tray menu has **Shortcuts** (the list in effect), **Edit config**,
 **Run on startup** and **Quit**.
 
+## Updates
+
+An installed rectwin keeps itself up to date. Twenty seconds after start and
+every six hours it reads `update.json` from the latest GitHub release, and
+acts on it only if all of this holds:
+
+- `update.json.sig` is a valid Ed25519 signature over it, made with the key
+  whose public half (`src/update.pub`) is compiled into the program,
+- the version it names is newer than the one running,
+- the downloaded `rectwin-setup-x64.exe` has the SHA-256 the signed file lists.
+
+Then it runs the setup program silently, which swaps the files and restarts
+rectwin. `updates` in the config chooses the behaviour:
+
+| `updates` | |
+|-----------|---|
+| `"auto"` (default) | Install new versions as they appear |
+| `"notify"` | Show a notification and an **Update to x.y.z** line in the tray menu; install when clicked |
+| `"off"` | Never look |
+
+A copy that was not installed by the setup program (a bare exe) never replaces
+itself: it only tells you, and the menu line opens the download page.
+
 ## Config
 
 `Edit config` in the tray menu opens the file, creating it with the defaults
@@ -62,6 +86,9 @@ gap = 0
 
 # The sizes a snap shortcut walks through when pressed repeatedly.
 cycle = ["1/2", "2/3", "1/3"]
+
+# New versions: "auto" installs them, "notify" only tells you, "off" never looks.
+updates = "auto"
 
 # "modifiers+key" = "action". This table replaces the built-in shortcuts
 # entirely, so deleting a line removes that shortcut.
@@ -133,7 +160,7 @@ server honours `gap` from the config.
 
 ```powershell
 cargo build --release        # target\release\rectwin.exe
-pwsh installer\build.ps1     # dist\rectwin-<version>-x64-setup.exe
+pwsh installer\build.ps1     # dist\rectwin-setup-x64.exe
 ```
 
 The installer needs Inno Setup 6 (`winget install JRSoftware.InnoSetup`).
@@ -152,6 +179,17 @@ If rustup defaults to the GNU toolchain, run clippy as
 keeps a console and traces every hotkey and config load.
 `assets\make-icon.ps1` regenerates the icon.
 
+## Releasing
+
+1. Bump `version` in `Cargo.toml`, commit.
+2. `git tag v<version> && git push origin main v<version>`.
+
+The `Release` workflow lints, tests, builds the setup program, writes and
+signs `update.json`, and publishes the release. Installed copies pick it up
+within six hours. The signing key is the repository secret
+`UPDATE_SIGNING_KEY`; `scripts/make-update-key.sh` created it and must not be
+run again, because installed copies only trust the key they were built with.
+
 ## Differences from RectangleWin
 
 - Shortcuts, gap and size cycle come from a TOML file and reload live;
@@ -167,7 +205,7 @@ keeps a console and traces every hotkey and config load.
 - A maximized window is restored before it is measured.
 - Centering shrinks a window that is larger than the work area.
 - Single instance; the tray icon comes back when Explorer restarts.
-- A proper installer, and its own icon.
+- A proper installer, signed self-updates, and its own icon.
 
 ## Limits
 

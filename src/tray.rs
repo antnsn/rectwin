@@ -5,13 +5,14 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyMenu, GetCursorPos,
-    GetSystemMetrics, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
+    GetSystemMetrics, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
 };
 use windows_sys::w;
 
@@ -23,6 +24,7 @@ static ICON: &[u8] = include_bytes!("../assets/rectwin.ico");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    Update,
     Shortcuts,
     EditConfig,
     ToggleAutorun,
@@ -100,12 +102,38 @@ pub fn add(hwnd: HWND) -> bool {
     unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 }
 }
 
+/// Sent as the tray message's lParam when the user clicks a balloon.
+pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
+
+/// Show a notification from the tray icon.
+pub fn balloon(hwnd: HWND, title: &str, text: &str) {
+    let mut nid = data(hwnd);
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    // Both buffers keep their terminating zero.
+    for (dst, src) in nid
+        .szInfoTitle
+        .iter_mut()
+        .take(63)
+        .zip(title.encode_utf16())
+    {
+        *dst = src;
+    }
+    for (dst, src) in nid.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
+        *dst = src;
+    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+}
+
 pub fn remove(hwnd: HWND) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &data(hwnd)) };
 }
 
 /// Show the menu at the cursor and block until it closes.
-pub fn menu(hwnd: HWND, autorun: bool) -> Option<Command> {
+/// `update` is the update line, if there is one: its text and whether it can
+/// be clicked.
+pub fn menu(hwnd: HWND, autorun: bool, update: Option<(String, bool)>) -> Option<Command> {
+    const UPDATE: usize = 5;
     const SHORTCUTS: usize = 1;
     const AUTORUN: usize = 2;
     const QUIT: usize = 3;
@@ -113,6 +141,12 @@ pub fn menu(hwnd: HWND, autorun: bool) -> Option<Command> {
     let checked = if autorun { MF_CHECKED } else { 0 };
     let picked = unsafe {
         let menu = CreatePopupMenu();
+        if let Some((text, enabled)) = &update {
+            let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            let state = if *enabled { 0 } else { MF_GRAYED };
+            AppendMenuW(menu, MF_STRING | state, UPDATE, text.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
         AppendMenuW(menu, MF_STRING, SHORTCUTS, w!("Shortcuts"));
         AppendMenuW(menu, MF_STRING, CONFIG, w!("Edit config"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -131,6 +165,7 @@ pub fn menu(hwnd: HWND, autorun: bool) -> Option<Command> {
         picked as usize
     };
     match picked {
+        UPDATE => Some(Command::Update),
         SHORTCUTS => Some(Command::Shortcuts),
         CONFIG => Some(Command::EditConfig),
         AUTORUN => Some(Command::ToggleAutorun),

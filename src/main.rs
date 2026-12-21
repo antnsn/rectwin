@@ -12,16 +12,18 @@ mod config;
 mod geometry;
 mod hook;
 mod hotkeys;
+mod http;
 mod mcp;
 mod ops;
 mod tray;
+mod update;
 mod win;
 
 use std::mem::zeroed;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 use windows_sys::Win32::Foundation::{
@@ -33,15 +35,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, Unregister
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MSG, MessageBoxW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_APP,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows_sys::w;
 
 use config::Config;
 use geometry::Fraction;
 use hotkeys::{Action, Cycle, Hotkey, MOD_NOREPEAT};
+use update::Updater;
 
 /// How often the config file is checked for changes.
 const RELOAD_TIMER_MS: u32 = 2000;
@@ -61,6 +64,15 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 /// Broadcast by Explorer when the taskbar is (re)created.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// Posted by the updater thread when its state changed.
+const WM_UPDATE: u32 = WM_APP + 2;
+/// The release file an installed copy updates itself with.
+const SETUP_ASSET: &str = "rectwin-setup-x64.exe";
+
+static UPDATER: OnceLock<Arc<Updater>> = OnceLock::new();
+/// The version the "update available" balloon was last shown for.
+static ANNOUNCED: Mutex<Option<String>> = Mutex::new(None);
 
 /// Never held across a message box or a window move: those pump messages and
 /// would re-enter.
@@ -277,8 +289,100 @@ fn show_shortcuts() {
     message_box(&format!("{sheet}\n\nConfig: {source}"), MB_ICONINFORMATION);
 }
 
+/// Whether the setup program put this copy here: its uninstaller sits next
+/// to it. Only such a copy updates itself; a portable one may be anywhere.
+fn installed_by_setup() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").is_file()))
+        .unwrap_or(false)
+}
+
+/// Run the downloaded setup program silently and wait for it. It closes this
+/// instance, replaces the files and starts the new version, so on success
+/// this rarely returns.
+fn run_setup(setup: &Path) -> Result<(), String> {
+    let status = std::process::Command::new(setup)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+        .status()
+        .map_err(|e| format!("the setup program did not start: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("the setup program failed ({status})"))
+    }
+}
+
+fn start_updater(hwnd: HWND) {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = PathBuf::from(local).join("rectwin").join("update");
+    // A download left behind by the update that started this instance.
+    let _ = std::fs::remove_dir_all(&dir);
+    let apply = installed_by_setup().then(|| Box::new(run_setup) as update::Apply);
+    trace!("updates: can install = {}", apply.is_some());
+    let target = update::Target {
+        asset: SETUP_ASSET,
+        dir,
+        apply,
+    };
+    let window = hwnd as isize;
+    let notify = Box::new(move || unsafe {
+        PostMessageW(window as HWND, WM_UPDATE, 0, 0);
+    });
+    let mode = || state().config.updates;
+    let _ = UPDATER.set(Updater::start(mode, target, Box::new(http::get), notify));
+}
+
+/// The updater has news: an error to show, or a version to announce.
+fn on_update_event(hwnd: HWND) {
+    let Some(updater) = UPDATER.get() else {
+        return;
+    };
+    trace!("updates: {:?}", updater.state());
+    if let Some(err) = updater.take_error() {
+        message_box(&err, MB_ICONWARNING);
+        return;
+    }
+    if let update::State::Available { version } = updater.state() {
+        {
+            let mut announced = ANNOUNCED.lock().unwrap_or_else(|p| p.into_inner());
+            if announced.as_deref() == Some(version.as_str()) {
+                return;
+            }
+            *announced = Some(version.clone());
+        }
+        let text = if updater.can_install() {
+            "Click here, or the tray icon, to install it."
+        } else {
+            "Click to open the download page."
+        };
+        tray::balloon(hwnd, &format!("rectwin {version} is available"), text);
+    }
+}
+
+/// The update line or balloon was clicked.
+fn update_clicked() {
+    let Some(updater) = UPDATER.get() else {
+        return;
+    };
+    match updater.state() {
+        update::State::Available { .. } if updater.can_install() => updater.install(),
+        // A portable copy does not replace itself: show where the new one is.
+        update::State::Available { .. } => {
+            shell_open(&format!("{}/latest", update::RELEASES), None);
+        }
+        _ => {}
+    }
+}
+
 fn tray_command(hwnd: HWND) {
-    match tray::menu(hwnd, autorun::enabled()) {
+    let update = UPDATER
+        .get()
+        .and_then(|updater| update::notice(&updater.state(), updater.can_install()));
+    match tray::menu(hwnd, autorun::enabled(), update) {
+        Some(tray::Command::Update) => update_clicked(),
         Some(tray::Command::Shortcuts) => show_shortcuts(),
         Some(tray::Command::EditConfig) => edit_config(),
         Some(tray::Command::ToggleAutorun) => {
@@ -302,12 +406,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             on_hotkey(wparam);
             0
         }
+        WM_UPDATE => {
+            on_update_event(hwnd);
+            0
+        }
         WM_TIMER => {
             reload(hwnd, false);
             0
         }
         tray::WM_TRAY => {
-            if matches!(lparam as u32, WM_RBUTTONUP | WM_LBUTTONUP) {
+            if lparam as u32 == tray::NIN_BALLOONUSERCLICK {
+                update_clicked();
+            } else if matches!(lparam as u32, WM_RBUTTONUP | WM_LBUTTONUP) {
                 tray_command(hwnd);
             }
             0
@@ -376,6 +486,7 @@ fn run_tray_app() {
         trace!("tray icon not added (no taskbar yet?)");
     }
     reload(hwnd, true);
+    start_updater(hwnd);
     unsafe { SetTimer(hwnd, 1, RELOAD_TIMER_MS, None) };
 
     let mut msg: MSG = unsafe { zeroed() };

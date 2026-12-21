@@ -234,6 +234,7 @@ fn get_config() -> Result<Value, String> {
         "path": path.map(|p| p.display().to_string()),
         "create_at": config::default_path().map(|p| p.display().to_string()),
         "gap": config.gap,
+        "updates": config.updates.name(),
         "cycle": config.cycle.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "keys": keys,
         "hotkeys_active": running,

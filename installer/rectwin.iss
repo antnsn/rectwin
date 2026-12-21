@@ -4,7 +4,8 @@
 ; Per-user install: no admin rights, no UAC prompt.
 ;   %LocalAppData%\Programs\rectwin, Start menu shortcut, optional autostart,
 ;   an entry under Settings > Apps > Installed apps.
-; Silent:  rectwin-<ver>-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES
+; Silent:  rectwin-setup-x64.exe /VERYSILENT /SUPPRESSMSGBOXES
+;          (this is also how the program updates itself)
 ;          add /TASKS="" to skip the autostart entry.
 
 #ifndef AppVersion
@@ -32,7 +33,9 @@ MinVersion=10.0.17763
 
 SourceDir=..
 OutputDir=dist
-OutputBaseFilename=rectwin-{#AppVersion}-x64-setup
+; No version in the name: releases/latest/download/<name> must stay stable,
+; and the updater in the program asks for exactly this file.
+OutputBaseFilename=rectwin-setup-x64
 SetupIconFile=assets\rectwin.ico
 UninstallDisplayIcon={app}\rectwin.exe
 UninstallDisplayName=rectwin
@@ -46,6 +49,14 @@ CloseApplications=no
 
 [Tasks]
 Name: "autostart"; Description: "Start rectwin when I sign in"
+
+[InstallDelete]
+; Old images set aside by SetAsideExe below. One that is still running stays
+; (the delete fails quietly) and goes on the next install.
+Type: files; Name: "{app}\rectwin.exe.old*"
+
+[UninstallDelete]
+Type: files; Name: "{app}\rectwin.exe.old*"
 
 [Files]
 Source: "target\release\rectwin.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -90,6 +101,35 @@ begin
   if Wnd <> 0 then
     Sleep(300);
   Result := FindWindowByClassName('rectwin') = 0;
+end;
+
+{ "rectwin mcp" instances have no window and belong to whichever MCP client
+  started them, so setup cannot close them, and they keep rectwin.exe open.
+  A running image cannot be overwritten but it can be renamed: move it aside
+  so the new exe can be written. Those instances keep running the old code
+  until their client restarts them. }
+procedure SetAsideExe();
+var
+  Exe, Old: String;
+  N: Integer;
+begin
+  Exe := ExpandConstant('{app}\rectwin.exe');
+  if not FileExists(Exe) then
+    Exit;
+  Old := Exe + '.old';
+  N := 0;
+  while FileExists(Old) and not DeleteFile(Old) and (N < 20) do
+  begin
+    N := N + 1;
+    Old := Exe + '.old' + IntToStr(N);
+  end;
+  RenameFile(Exe, Old);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    SetAsideExe();
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
