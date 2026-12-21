@@ -1,0 +1,9 @@
+rectwin
+Copyright 2026 Marius Antonsen
+
+This is a Rust port of RectangleWin (https://github.com/ahmetb/RectangleWin),
+Copyright 2022 Ahmet Alp Balkan, licensed under the Apache License 2.0.
+
+The key bindings, the "zonable window" rules and the snapping behaviour follow
+RectangleWin's Go source. The window filter is in turn adapted from Microsoft PowerToys
+FancyZones (MIT License).
