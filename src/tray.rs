@@ -24,6 +24,7 @@ static ICON: &[u8] = include_bytes!("../assets/rectwin.ico");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Shortcuts,
+    EditConfig,
     ToggleAutorun,
     Quit,
 }
@@ -108,10 +109,12 @@ pub fn menu(hwnd: HWND, autorun: bool) -> Option<Command> {
     const SHORTCUTS: usize = 1;
     const AUTORUN: usize = 2;
     const QUIT: usize = 3;
+    const CONFIG: usize = 4;
     let checked = if autorun { MF_CHECKED } else { 0 };
     let picked = unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, SHORTCUTS, w!("Shortcuts"));
+        AppendMenuW(menu, MF_STRING, CONFIG, w!("Edit config"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | checked, AUTORUN, w!("Run on startup"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -129,6 +132,7 @@ pub fn menu(hwnd: HWND, autorun: bool) -> Option<Command> {
     };
     match picked {
         SHORTCUTS => Some(Command::Shortcuts),
+        CONFIG => Some(Command::EditConfig),
         AUTORUN => Some(Command::ToggleAutorun),
         QUIT => Some(Command::Quit),
         _ => None,

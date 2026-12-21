@@ -40,6 +40,27 @@ impl Fraction {
 
     /// The order repeated presses of one hotkey walk through.
     pub const CYCLE: [Self; 3] = [Self::HALF, Self::TWO_THIRDS, Self::ONE_THIRD];
+
+    /// A share of the screen: `0 < num <= den`, with a sane denominator.
+    pub const fn new(num: i32, den: i32) -> Option<Self> {
+        if num >= 1 && num <= den && den <= 100 {
+            Some(Self { num, den })
+        } else {
+            None
+        }
+    }
+
+    /// "1/2", "2/3", ...
+    pub fn parse(text: &str) -> Option<Self> {
+        let (num, den) = text.trim().split_once('/')?;
+        Self::new(num.trim().parse().ok()?, den.trim().parse().ok()?)
+    }
+}
+
+impl std::fmt::Display for Fraction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.num, self.den)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +121,35 @@ pub fn snap_corner(work: Rect, corner: Corner, frac: Fraction) -> Rect {
         trailing(work.top, work.height(), Fraction::HALF)
     };
     Rect::new(x.0, y.0, x.1, y.1)
+}
+
+/// Where a snap puts the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Edge(Edge),
+    Corner(Corner),
+}
+
+pub fn snap(work: Rect, target: Target, frac: Fraction) -> Rect {
+    match target {
+        Target::Edge(edge) => snap_edge(work, edge, frac),
+        Target::Corner(corner) => snap_corner(work, corner, frac),
+    }
+}
+
+/// Shrink `r` by `by` pixels on every side.
+pub fn inset(r: Rect, by: i32) -> Rect {
+    Rect::new(r.left + by, r.top + by, r.right - by, r.bottom - by)
+}
+
+/// Lay out with `place` so that `gap` pixels are left around the work area
+/// and between neighbouring windows.
+pub fn with_gap(work: Rect, gap: i32, place: impl FnOnce(Rect) -> Rect) -> Rect {
+    if gap <= 0 {
+        return place(work);
+    }
+    let outer = gap / 2;
+    inset(place(inset(work, outer)), gap - outer)
 }
 
 /// Centre `cur` in `work`, keeping its size (shrunk to fit if it is larger).
@@ -213,6 +263,51 @@ mod tests {
         let odd = center(ODD, Rect::new(0, 0, 800, 600));
         assert_eq!((odd.width(), odd.height()), (800, 600));
         assert_eq!(center(ODD, odd), odd);
+    }
+
+    #[test]
+    fn fractions_parse_and_print() {
+        assert_eq!(Fraction::parse("1/2"), Some(Fraction::HALF));
+        assert_eq!(Fraction::parse(" 2 / 3 "), Some(Fraction::TWO_THIRDS));
+        assert_eq!(Fraction::parse("3/4").unwrap().to_string(), "3/4");
+        assert_eq!(Fraction::parse("1/1").unwrap().to_string(), "1/1");
+        for bad in [
+            "", "1", "0/2", "3/2", "-1/2", "1/0", "a/b", "1/2/3", "1/101",
+        ] {
+            assert_eq!(Fraction::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn snap_dispatches_on_target() {
+        assert_eq!(
+            snap(WORK, Target::Edge(Edge::Left), Fraction::HALF),
+            snap_edge(WORK, Edge::Left, Fraction::HALF)
+        );
+        assert_eq!(
+            snap(WORK, Target::Corner(Corner::TopRight), Fraction::ONE_THIRD),
+            snap_corner(WORK, Corner::TopRight, Fraction::ONE_THIRD)
+        );
+        let quarter = Fraction::new(1, 4).unwrap();
+        assert_eq!(
+            snap(WORK, Target::Edge(Edge::Right), quarter),
+            Rect::new(2880, 0, 3840, 2112)
+        );
+    }
+
+    #[test]
+    fn gap_is_uniform_around_and_between() {
+        let work = Rect::new(0, 0, 1000, 600);
+        let left = with_gap(work, 10, |w| snap_edge(w, Edge::Left, Fraction::HALF));
+        let right = with_gap(work, 10, |w| snap_edge(w, Edge::Right, Fraction::HALF));
+        assert_eq!(left, Rect::new(10, 10, 495, 590));
+        assert_eq!(right, Rect::new(505, 10, 990, 590));
+        assert_eq!(right.left - left.right, 10);
+        // No gap: untouched.
+        assert_eq!(
+            with_gap(work, 0, |w| snap_edge(w, Edge::Left, Fraction::HALF)),
+            Rect::new(0, 0, 500, 600)
+        );
     }
 
     #[test]

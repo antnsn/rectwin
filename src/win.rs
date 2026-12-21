@@ -2,23 +2,31 @@
 
 use std::fmt;
 use std::mem::{size_of, zeroed};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{GetLastError, HWND, RECT};
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetDesktopWindow,
-    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect, HWND_NOTOPMOST,
-    HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WS_CHILD, WS_DISABLED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_THICKFRAME,
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY, SW_MAXIMIZE, SW_RESTORE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WS_CHILD, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::geometry::{Rect, outer_rect};
@@ -159,8 +167,13 @@ pub fn is_zonable(hwnd: HWND) -> bool {
 }
 
 /// Move `hwnd` so its visible frame is the rect `target(work_area, frame)`
-/// returns. `Ok(false)` means it was already there.
-pub fn place(hwnd: HWND, target: impl FnOnce(Rect, Rect) -> Rect) -> Result<bool, Error> {
+/// returns. `work` overrides the work area, to place the window on another
+/// monitor. `Ok(false)` means it was already there.
+pub fn place(
+    hwnd: HWND,
+    work: Option<Rect>,
+    target: impl Fn(Rect, Rect) -> Rect,
+) -> Result<bool, Error> {
     if !is_zonable(hwnd) {
         return Err(Error::NotZonable);
     }
@@ -169,28 +182,215 @@ pub fn place(hwnd: HWND, target: impl FnOnce(Rect, Rect) -> Rect) -> Result<bool
     if unsafe { IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 } {
         unsafe { ShowWindow(hwnd, SW_RESTORE) };
     }
-    let rect = window_rect(hwnd)?;
-    let frame = frame_rect(hwnd).unwrap_or(rect);
-    let work = work_area(hwnd)?;
-    let outer = outer_rect(target(work, frame), rect, frame);
-    if outer == rect {
-        return Ok(false);
+    let mut moved = false;
+    // Twice: crossing to a monitor with another scale factor changes the
+    // invisible borders, so the first move can land a few pixels off.
+    for _ in 0..2 {
+        let rect = window_rect(hwnd)?;
+        let frame = frame_rect(hwnd).unwrap_or(rect);
+        let work = match work {
+            Some(work) => work,
+            None => work_area(hwnd)?,
+        };
+        let outer = outer_rect(target(work, frame), rect, frame);
+        if outer == rect {
+            break;
+        }
+        let ok = unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                outer.left,
+                outer.top,
+                outer.width(),
+                outer.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        if ok == 0 {
+            return Err(os_error("SetWindowPos"));
+        }
+        moved = true;
     }
-    let moved = unsafe {
-        SetWindowPos(
-            hwnd,
+    Ok(moved)
+}
+
+/// The visible frame of a window, in physical pixels.
+pub fn frame(hwnd: HWND) -> Result<Rect, Error> {
+    match frame_rect(hwnd) {
+        Some(frame) => Ok(frame),
+        None => window_rect(hwnd),
+    }
+}
+
+/// A window handle from its numeric id, if that window still exists.
+pub fn from_id(id: isize) -> Option<HWND> {
+    let hwnd = id as HWND;
+    (unsafe { IsWindow(hwnd) } != 0).then_some(hwnd)
+}
+
+/// Bring a window to the front. Windows may refuse a background process;
+/// the result says whether it actually became the foreground window.
+pub fn focus(hwnd: HWND) -> Result<bool, Error> {
+    if !is_zonable(hwnd) {
+        return Err(Error::NotZonable);
+    }
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+        Ok(GetForegroundWindow() == hwnd)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    handle: isize,
+    /// The whole screen.
+    pub bounds: Rect,
+    /// The screen minus the taskbar: what windows are snapped into.
+    pub work: Rect,
+    pub primary: bool,
+    /// Display scaling: 1.0 = 100 %, 1.5 = 150 %.
+    pub scale: f64,
+}
+
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    out: LPARAM,
+) -> i32 {
+    unsafe { (*(out as *mut Vec<HMONITOR>)).push(monitor) };
+    1
+}
+
+/// All monitors, primary first, then left to right, top to bottom.
+pub fn monitors() -> Vec<Monitor> {
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
             null_mut(),
-            outer.left,
-            outer.top,
-            outer.width(),
-            outer.height(),
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            null(),
+            Some(collect_monitor),
+            (&raw mut handles) as LPARAM,
         )
     };
-    if moved == 0 {
-        return Err(os_error("SetWindowPos"));
+    let mut list: Vec<Monitor> = handles
+        .into_iter()
+        .filter_map(|handle| {
+            let mut info: MONITORINFO = unsafe { zeroed() };
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if unsafe { GetMonitorInfoW(handle, &mut info) } == 0 {
+                return None;
+            }
+            let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+            unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+            Some(Monitor {
+                handle: handle as isize,
+                bounds: from_win(info.rcMonitor),
+                work: from_win(info.rcWork),
+                primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+                scale: f64::from(dpi_x) / 96.0,
+            })
+        })
+        .collect();
+    list.sort_by_key(|m| (!m.primary, m.bounds.left, m.bounds.top));
+    list
+}
+
+#[derive(Clone, Debug)]
+pub struct Window {
+    pub id: isize,
+    pub title: String,
+    /// Executable name without ".exe"; empty if it could not be read.
+    pub process: String,
+    /// Visible frame.
+    pub rect: Rect,
+    /// Index into `monitors()`.
+    pub monitor: Option<usize>,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub foreground: bool,
+    pub topmost: bool,
+}
+
+fn title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+fn process_name(hwnd: HWND) -> String {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return String::new();
     }
-    Ok(true)
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(process) };
+    if ok == 0 {
+        return String::new();
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    std::path::Path::new(&path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Hidden by the shell: on another virtual desktop, or a suspended store app.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr >= 0 && cloaked != 0
+}
+
+unsafe extern "system" fn collect_window(hwnd: HWND, out: LPARAM) -> i32 {
+    unsafe { (*(out as *mut Vec<HWND>)).push(hwnd) };
+    1
+}
+
+/// The windows a person would call "open windows", front to back.
+pub fn windows() -> Vec<Window> {
+    let mut handles: Vec<HWND> = Vec::new();
+    unsafe { EnumWindows(Some(collect_window), (&raw mut handles) as LPARAM) };
+    let monitors = monitors();
+    let foreground = unsafe { GetForegroundWindow() };
+    handles
+        .into_iter()
+        .filter(|&hwnd| is_zonable(hwnd) && !is_cloaked(hwnd))
+        .filter_map(|hwnd| {
+            let title = title(hwnd);
+            if title.is_empty() {
+                return None;
+            }
+            let on = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } as isize;
+            let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            Some(Window {
+                id: hwnd as isize,
+                title,
+                process: process_name(hwnd),
+                rect: frame(hwnd).ok()?,
+                monitor: monitors.iter().position(|m| m.handle == on),
+                maximized: unsafe { IsZoomed(hwnd) } != 0,
+                minimized: unsafe { IsIconic(hwnd) } != 0,
+                foreground: hwnd == foreground,
+                topmost: ex_style & WS_EX_TOPMOST != 0,
+            })
+        })
+        .collect()
 }
 
 pub fn maximize(hwnd: HWND) -> Result<(), Error> {
@@ -294,7 +494,7 @@ mod tests {
         for frac in Fraction::CYCLE {
             for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
                 let want = snap_edge(work, edge, frac);
-                place(hwnd, |w, _| snap_edge(w, edge, frac)).unwrap();
+                place(hwnd, None, |w, _| snap_edge(w, edge, frac)).unwrap();
                 assert_eq!(frame_rect(hwnd), Some(want), "{edge:?} {frac:?}");
                 checked += 1;
             }
@@ -305,7 +505,7 @@ mod tests {
                 Corner::BottomRight,
             ] {
                 let want = snap_corner(work, corner, frac);
-                place(hwnd, |w, _| snap_corner(w, corner, frac)).unwrap();
+                place(hwnd, None, |w, _| snap_corner(w, corner, frac)).unwrap();
                 assert_eq!(frame_rect(hwnd), Some(want), "{corner:?} {frac:?}");
                 checked += 1;
             }
@@ -314,28 +514,52 @@ mod tests {
 
         // Already in place: no move.
         let last = frame_rect(hwnd).unwrap();
-        assert!(!place(hwnd, |_, _| last).unwrap());
+        assert!(!place(hwnd, None, |_, _| last).unwrap());
 
         // Snapping out of maximized restores first.
         maximize(hwnd).unwrap();
         assert!(unsafe { IsZoomed(hwnd) } != 0);
         let want = snap_edge(work, Edge::Left, Fraction::HALF);
-        place(hwnd, |w, _| snap_edge(w, Edge::Left, Fraction::HALF)).unwrap();
+        place(hwnd, None, |w, _| snap_edge(w, Edge::Left, Fraction::HALF)).unwrap();
         assert!(unsafe { IsZoomed(hwnd) } == 0);
         assert_eq!(frame_rect(hwnd), Some(want));
 
         // Centre keeps the size and is stable when repeated.
-        place(hwnd, center).unwrap();
+        place(hwnd, None, center).unwrap();
         let centered = frame_rect(hwnd).unwrap();
         assert_eq!(
             (centered.width(), centered.height()),
             (want.width(), want.height())
         );
-        assert!(!place(hwnd, center).unwrap());
+        assert!(!place(hwnd, None, center).unwrap());
 
         assert!(toggle_topmost(hwnd).unwrap());
         assert!(!toggle_topmost(hwnd).unwrap());
 
         unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn lists_monitors_primary_first() {
+        let all = monitors();
+        assert!(!all.is_empty());
+        assert!(all[0].primary);
+        assert_eq!(all.iter().filter(|m| m.primary).count(), 1);
+        for m in &all {
+            assert!(m.work.width() > 0 && m.work.width() <= m.bounds.width());
+            assert!(m.work.height() > 0 && m.work.height() <= m.bounds.height());
+            assert!((0.5..=5.0).contains(&m.scale), "scale {}", m.scale);
+        }
+    }
+
+    #[test]
+    fn listed_windows_are_real_and_titled() {
+        let count = monitors().len();
+        for w in windows() {
+            assert!(!w.title.is_empty());
+            assert_eq!(from_id(w.id).map(|h| h as isize), Some(w.id));
+            assert!(w.monitor.is_none_or(|i| i < count));
+        }
+        assert_eq!(from_id(0), None);
     }
 }
