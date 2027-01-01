@@ -41,7 +41,8 @@ These are global: `Alt+Shift+arrows` no longer reach the focused program
 (editors use them for column selection or moving lines). Pick other keys in
 the config if that is in your way.
 
-The tray menu has **Shortcuts** (the list in effect), **Edit config**,
+The tray menu shows the version and has **Check for updates**, **Shortcuts**
+(the list in effect), **Edit config**,
 **Run on startup** and **Quit**.
 
 ## Updates
@@ -63,6 +64,10 @@ rectwin. `updates` in the config chooses the behaviour:
 | `"auto"` (default) | Install new versions as they appear |
 | `"notify"` | Show a notification and an **Update to x.y.z** line in the tray menu; install when clicked |
 | `"off"` | Never look |
+
+**Check for updates** in the tray menu looks right away, whatever `updates` is
+set to, and says so if there is nothing newer. With `"auto"` it also installs
+what it finds; otherwise the line turns into **Update to x.y.z**.
 
 A copy that was not installed by the setup program (a bare exe) never replaces
 itself: it only tells you, and the menu line opens the download page.

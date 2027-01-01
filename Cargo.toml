@@ -1,6 +1,6 @@
 [package]
 name = "rectwin"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Hotkey window snapping for Windows (Rust port of RectangleWin)"

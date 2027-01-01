@@ -158,6 +158,8 @@ pub struct Target {
 pub enum State {
     /// Nothing newer is known.
     Idle,
+    /// The user asked for a look, and it is under way.
+    Checking,
     /// A newer version exists and waits for the user.
     Available { version: String },
     /// Being downloaded and installed.
@@ -169,7 +171,8 @@ pub enum State {
 /// The tray menu line for a state, and whether it can be clicked.
 pub fn notice(state: &State, can_install: bool) -> Option<(String, bool)> {
     match state {
-        State::Idle => None,
+        State::Idle => Some(("Check for updates".into(), true)),
+        State::Checking => Some(("Checking for updates…".into(), false)),
         State::Available { version } if can_install => Some((format!("Update to {version}"), true)),
         State::Available { version } => Some((format!("rectwin {version} is out"), true)),
         State::Working { version } => Some((format!("Updating to {version}…"), false)),
@@ -180,6 +183,8 @@ pub fn notice(state: &State, can_install: bool) -> Option<(String, bool)> {
 struct Inner {
     state: State,
     error: Option<String>,
+    /// A look the user asked for found nothing newer.
+    up_to_date: bool,
     /// A version that did not install. It is not tried again by itself:
     /// a copy that can never take it would fetch it at every look.
     failed: Option<String>,
@@ -243,6 +248,7 @@ impl Updater {
             inner: Mutex::new(Inner {
                 state: State::Idle,
                 error: None,
+                up_to_date: false,
                 failed: None,
             }),
             target,
@@ -264,7 +270,17 @@ impl Updater {
         self.inner().state.clone()
     }
 
-    /// Why the last install did not happen, once.
+    /// The version that is running.
+    pub fn current(&self) -> &str {
+        &self.current
+    }
+
+    /// Whether the user asked and nothing newer exists, once.
+    pub fn take_up_to_date(&self) -> bool {
+        std::mem::take(&mut self.inner().up_to_date)
+    }
+
+    /// Why the last install or requested look failed, once.
     pub fn take_error(&self) -> Option<String> {
         self.inner().error.take()
     }
@@ -311,6 +327,48 @@ impl Updater {
             self.set(State::Available {
                 version: manifest.version,
             });
+        }
+    }
+
+    /// The user asked for a look now. Unlike the regular looks, its outcome
+    /// is always reported. Returns at once; follow [`Updater::state`].
+    pub fn check_now(self: &Arc<Self>, install: bool) {
+        {
+            let mut inner = self.inner();
+            if inner.state != State::Idle {
+                return;
+            }
+            inner.state = State::Checking;
+        }
+        (self.notify)();
+        let this = self.clone();
+        std::thread::spawn(move || this.finish_check(install));
+    }
+
+    fn finish_check(&self, install: bool) {
+        let outcome = if self.key.is_some() {
+            self.check()
+        } else {
+            Err("this build has no update key".into())
+        };
+        match outcome {
+            Ok(Some(manifest)) => self.found(manifest, install),
+            outcome => {
+                {
+                    let mut inner = self.inner();
+                    // A regular look may have found something meanwhile.
+                    if inner.state == State::Checking {
+                        inner.state = State::Idle;
+                        match outcome {
+                            Err(e) => {
+                                inner.error = Some(format!("Could not check for updates: {e}"));
+                            }
+                            Ok(_) => inner.up_to_date = true,
+                        }
+                    }
+                }
+                (self.notify)();
+            }
         }
     }
 
@@ -441,7 +499,11 @@ mod tests {
     #[test]
     fn the_menu_line_follows_the_state() {
         let v = || "0.3.0".to_string();
-        assert_eq!(notice(&State::Idle, true), None);
+        assert_eq!(
+            notice(&State::Idle, true),
+            Some(("Check for updates".into(), true))
+        );
+        assert!(!notice(&State::Checking, true).unwrap().1);
         assert_eq!(
             notice(&State::Available { version: v() }, true),
             Some(("Update to 0.3.0".into(), true))
@@ -607,6 +669,74 @@ mod tests {
             }
         );
         assert_eq!(r.applied.load(Ordering::SeqCst), 1);
+    }
+
+    fn wait_for_check(u: &Updater) {
+        for _ in 0..200 {
+            if !matches!(u.state(), State::Checking | State::Working { .. }) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("still {:?}", u.state());
+    }
+
+    #[test]
+    fn a_requested_check_always_reports_back() {
+        let version = || "0.2.0".to_string();
+
+        let r = rig("now-install", good_release(), true, true);
+        r.updater.check_now(true);
+        wait_for_check(&r.updater);
+        assert_eq!(r.updater.state(), State::Ready { version: version() });
+        assert_eq!(r.applied.load(Ordering::SeqCst), 1);
+
+        let r = rig("now-offer", good_release(), true, true);
+        r.updater.check_now(false);
+        wait_for_check(&r.updater);
+        assert_eq!(r.updater.state(), State::Available { version: version() });
+        assert_eq!(r.applied.load(Ordering::SeqCst), 0);
+        assert!(!r.updater.take_up_to_date());
+
+        let same = release("0.1.0", b"new build", &sha256_hex(b"new build"));
+        let r = rig("now-same", same, true, true);
+        r.updater.check_now(true);
+        wait_for_check(&r.updater);
+        assert_eq!(r.updater.state(), State::Idle);
+        assert!(r.updater.take_up_to_date());
+        assert!(!r.updater.take_up_to_date(), "reported once");
+        assert_eq!(r.updater.take_error(), None);
+
+        // Offline, and a build that can verify nothing: not "up to date".
+        for (name, key) in [("now-offline", true), ("now-keyless", false)] {
+            let r = rig(name, HashMap::new(), true, key);
+            r.updater.check_now(true);
+            wait_for_check(&r.updater);
+            assert_eq!(r.updater.state(), State::Idle);
+            assert!(!r.updater.take_up_to_date());
+            assert!(r.updater.take_error().unwrap().contains("Could not check"));
+        }
+    }
+
+    /// The release on GitHub verifies with the key this build carries.
+    #[test]
+    #[ignore = "needs the network"]
+    fn the_published_release_is_signed_for_us() {
+        let target = Target {
+            asset: "rectwin-setup-x64.exe",
+            dir: std::env::temp_dir(),
+            apply: None,
+        };
+        let u = Updater::new(
+            target,
+            public_key(),
+            RELEASES.into(),
+            "0.0.1",
+            Box::new(crate::http::get),
+            Box::new(|| {}),
+        );
+        let manifest = u.check().unwrap().expect("newer than 0.0.1");
+        assert!(manifest.files.contains_key("rectwin-setup-x64.exe"));
     }
 
     #[test]

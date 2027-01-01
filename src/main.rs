@@ -349,6 +349,11 @@ fn on_update_event(hwnd: HWND) {
         message_box(&err, MB_ICONWARNING);
         return;
     }
+    if updater.take_up_to_date() {
+        let text = format!("{} is the latest version.", updater.current());
+        tray::balloon(hwnd, "rectwin is up to date", &text);
+        return;
+    }
     if let update::State::Available { version } = updater.state() {
         {
             let mut announced = ANNOUNCED.lock().unwrap_or_else(|p| p.into_inner());
@@ -366,8 +371,8 @@ fn on_update_event(hwnd: HWND) {
     }
 }
 
-/// The update line or balloon was clicked.
-fn update_clicked() {
+/// The update line in the menu was clicked, or the balloon.
+fn update_clicked(balloon: bool) {
     let Some(updater) = UPDATER.get() else {
         return;
     };
@@ -376,6 +381,11 @@ fn update_clicked() {
         // A portable copy does not replace itself: show where the new one is.
         update::State::Available { .. } => {
             shell_open(&format!("{}/latest", update::RELEASES), None);
+        }
+        // The balloon may be the one that says there is nothing newer.
+        update::State::Idle if !balloon => {
+            let install = state().config.updates == config::Updates::Auto;
+            updater.check_now(install);
         }
         _ => {}
     }
@@ -386,7 +396,7 @@ fn tray_command(hwnd: HWND) {
         .get()
         .and_then(|updater| update::notice(&updater.state(), updater.can_install()));
     match tray::menu(hwnd, autorun::enabled(), update) {
-        Some(tray::Command::Update) => update_clicked(),
+        Some(tray::Command::Update) => update_clicked(false),
         Some(tray::Command::Shortcuts) => show_shortcuts(),
         Some(tray::Command::EditConfig) => edit_config(),
         Some(tray::Command::ToggleAutorun) => {
@@ -420,7 +430,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         tray::WM_TRAY => {
             if lparam as u32 == tray::NIN_BALLOONUSERCLICK {
-                update_clicked();
+                update_clicked(true);
             } else if matches!(lparam as u32, WM_RBUTTONUP | WM_LBUTTONUP) {
                 tray_command(hwnd);
             }

@@ -20,6 +20,8 @@ use windows_sys::w;
 pub const WM_TRAY: u32 = WM_APP + 1;
 
 const ICON_ID: u32 = 1;
+/// Shown as the tooltip and on top of the menu.
+const NAME: &str = concat!("rectwin ", env!("CARGO_PKG_VERSION"));
 static ICON: &[u8] = include_bytes!("../assets/rectwin.ico");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +98,7 @@ pub fn add(hwnd: HWND) -> bool {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = load_icon();
-    for (dst, src) in nid.szTip.iter_mut().zip("rectwin".encode_utf16()) {
+    for (dst, src) in nid.szTip.iter_mut().zip(NAME.encode_utf16()) {
         *dst = src;
     }
     unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 }
@@ -141,12 +143,14 @@ pub fn menu(hwnd: HWND, autorun: bool, update: Option<(String, bool)>) -> Option
     let checked = if autorun { MF_CHECKED } else { 0 };
     let picked = unsafe {
         let menu = CreatePopupMenu();
+        let name: Vec<u16> = NAME.encode_utf16().chain(Some(0)).collect();
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, name.as_ptr());
         if let Some((text, enabled)) = &update {
             let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
             let state = if *enabled { 0 } else { MF_GRAYED };
             AppendMenuW(menu, MF_STRING | state, UPDATE, text.as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, SHORTCUTS, w!("Shortcuts"));
         AppendMenuW(menu, MF_STRING, CONFIG, w!("Edit config"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());

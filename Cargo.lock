@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "rectwin"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ring",
  "serde_json",
