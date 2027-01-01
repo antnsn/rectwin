@@ -113,6 +113,10 @@ fn on_hotkey(id: usize) {
     let (action, size, gap) = {
         let mut guard = state();
         let State { config, cycle, .. } = &mut *guard;
+        if !config.ignore.is_empty() && config.ignores(&win::process_name(hwnd)) {
+            trace!("{hwnd:?} belongs to an ignored program");
+            return;
+        }
         let Some(hotkey) = config.keys.get(id) else {
             return;
         };

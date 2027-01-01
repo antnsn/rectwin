@@ -25,8 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY, SW_MAXIMIZE, SW_RESTORE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WS_CHILD, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+    ShowWindow, WS_CAPTION, WS_CHILD, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::geometry::{Rect, outer_rect};
@@ -35,6 +35,8 @@ use crate::geometry::{Rect, outer_rect};
 pub enum Error {
     /// Desktop, taskbar, tool windows, owned dialogs and the like.
     NotZonable,
+    /// A borderless fullscreen window, which snaps leave alone.
+    Fullscreen,
     Os {
         call: &'static str,
         code: u32,
@@ -45,6 +47,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::NotZonable => write!(f, "not a movable top-level window"),
+            Error::Fullscreen => write!(f, "the window is in borderless fullscreen"),
             Error::Os { call, code } => write!(f, "{call} failed (error {code})"),
         }
     }
@@ -82,6 +85,11 @@ pub fn style_is_zonable(style: u32, ex_style: u32) -> bool {
         return false;
     }
     style & (WS_CHILD | WS_DISABLED) == 0 && ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
+}
+
+/// No title bar and no resize border: maximized, it covers the whole monitor.
+fn is_borderless(style: u32) -> bool {
+    style & WS_CAPTION != WS_CAPTION && style & WS_THICKFRAME == 0
 }
 
 pub fn is_system_class(class: &str) -> bool {
@@ -124,15 +132,19 @@ fn frame_rect(hwnd: HWND) -> Option<Rect> {
     (hr >= 0).then(|| from_win(r))
 }
 
-/// Work area (monitor minus taskbar) of the monitor the window is on.
-fn work_area(hwnd: HWND) -> Result<Rect, Error> {
+/// Bounds and work area (bounds minus taskbar) of the monitor the window is on.
+fn monitor_areas(hwnd: HWND) -> Result<(Rect, Rect), Error> {
     let mut info: MONITORINFO = unsafe { zeroed() };
     info.cbSize = size_of::<MONITORINFO>() as u32;
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
         return Err(os_error("GetMonitorInfoW"));
     }
-    Ok(from_win(info.rcWork))
+    Ok((from_win(info.rcMonitor), from_win(info.rcWork)))
+}
+
+fn work_area(hwnd: HWND) -> Result<Rect, Error> {
+    monitor_areas(hwnd).map(|(_, work)| work)
 }
 
 fn has_no_visible_owner(hwnd: HWND) -> bool {
@@ -144,6 +156,14 @@ fn has_no_visible_owner(hwnd: HWND) -> bool {
         Ok(r) => r.width() == 0 || r.height() == 0,
         Err(_) => false,
     }
+}
+
+/// Maximized over the whole monitor, taskbar included, without a frame.
+fn is_borderless_fullscreen(hwnd: HWND) -> Result<bool, Error> {
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    Ok(unsafe { IsZoomed(hwnd) } != 0
+        && is_borderless(style)
+        && window_rect(hwnd)?.contains(monitor_areas(hwnd)?.0))
 }
 
 pub fn is_zonable(hwnd: HWND) -> bool {
@@ -176,6 +196,11 @@ pub fn place(
 ) -> Result<bool, Error> {
     if !is_zonable(hwnd) {
         return Err(Error::NotZonable);
+    }
+    // Games like World of Warcraft keep rendering at the snapped size when they
+    // are put back, so once moved there is no way to undo it from here.
+    if is_borderless_fullscreen(hwnd)? {
+        return Err(Error::Fullscreen);
     }
     // A maximized window ignores SetWindowPos and has different borders, so
     // restore it before measuring.
@@ -322,7 +347,8 @@ fn title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
-fn process_name(hwnd: HWND) -> String {
+/// Executable name without ".exe"; empty if it could not be read.
+pub fn process_name(hwnd: HWND) -> String {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -397,6 +423,32 @@ pub fn maximize(hwnd: HWND) -> Result<(), Error> {
     if !is_zonable(hwnd) {
         return Err(Error::NotZonable);
     }
+    let (bounds, work) = monitor_areas(hwnd)?;
+    // Some games (World of Warcraft) stay flagged as maximized when they are
+    // snapped out of borderless fullscreen. Windows then ignores SW_MAXIMIZE,
+    // so such a window has to be put back by hand.
+    if unsafe { IsZoomed(hwnd) } != 0 && !frame(hwnd)?.contains(work) {
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+        if is_borderless(style) {
+            let ok = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    bounds.left,
+                    bounds.top,
+                    bounds.width(),
+                    bounds.height(),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            return if ok == 0 {
+                Err(os_error("SetWindowPos"))
+            } else {
+                Ok(())
+            };
+        }
+        unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
     unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
     Ok(())
 }
@@ -424,8 +476,8 @@ mod tests {
     use super::*;
     use crate::geometry::{Corner, Edge, Fraction, center, snap_corner, snap_edge};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_APPWINDOW,
-        WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_VISIBLE,
+        CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+        WS_SYSMENU, WS_VISIBLE,
     };
     use windows_sys::w;
 
@@ -537,6 +589,65 @@ mod tests {
         assert!(!toggle_topmost(hwnd).unwrap());
 
         unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// A window that is moved while it stays flagged as maximized, as World of
+    /// Warcraft does, must still come back when maximized.
+    #[test]
+    #[ignore = "opens a window on the desktop"]
+    fn maximizes_a_displaced_maximized_window() {
+        enable_dpi_awareness();
+        for (style, borderless) in [(WS_POPUP, true), (WS_OVERLAPPEDWINDOW, false)] {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    w!("STATIC"),
+                    w!("rectwin maximize test"),
+                    style,
+                    120,
+                    120,
+                    640,
+                    480,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            maximize(hwnd_shown(hwnd)).unwrap();
+            let full = window_rect(hwnd).unwrap();
+            let (bounds, work) = monitor_areas(hwnd).unwrap();
+            if borderless {
+                assert_eq!(full, bounds);
+                // Snaps leave it alone.
+                let snapped = place(hwnd, None, |w, _| snap_edge(w, Edge::Left, Fraction::HALF));
+                assert!(matches!(snapped, Err(Error::Fullscreen)));
+                assert_eq!(window_rect(hwnd).unwrap(), full);
+            }
+
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            assert!(unsafe { SetWindowPos(hwnd, null_mut(), 300, 200, 700, 500, flags) } != 0);
+            assert!(unsafe { IsZoomed(hwnd) } != 0);
+            assert!(!frame(hwnd).unwrap().contains(work));
+
+            maximize(hwnd).unwrap();
+            assert_eq!(window_rect(hwnd).unwrap(), full, "borderless: {borderless}");
+            unsafe { DestroyWindow(hwnd) };
+        }
+    }
+
+    fn hwnd_shown(hwnd: HWND) -> HWND {
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        hwnd
+    }
+
+    #[test]
+    fn borderless_styles() {
+        assert!(is_borderless(0x9500_0000)); // World of Warcraft, fullscreen
+        assert!(!is_borderless(WS_OVERLAPPEDWINDOW));
+        assert!(!is_borderless(WS_POPUP | WS_THICKFRAME));
+        assert!(!is_borderless(WS_POPUP | WS_CAPTION));
     }
 
     #[test]

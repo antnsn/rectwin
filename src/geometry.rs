@@ -25,6 +25,14 @@ impl Rect {
     pub const fn height(&self) -> i32 {
         self.bottom - self.top
     }
+
+    /// Whether `other` lies entirely within this rect.
+    pub const fn contains(&self, other: Rect) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +188,15 @@ mod tests {
     const WORK: Rect = Rect::new(0, 0, 3840, 2112);
     // Second monitor to the left, taskbar on top, sizes not divisible by 2 or 3.
     const ODD: Rect = Rect::new(-1921, 48, -2, 1079);
+
+    #[test]
+    fn contains_needs_every_side() {
+        assert!(WORK.contains(WORK));
+        assert!(WORK.contains(inset(WORK, 1)));
+        assert!(!inset(WORK, 1).contains(WORK));
+        assert!(!WORK.contains(ODD));
+        assert!(!snap_edge(WORK, Edge::Right, Fraction::HALF).contains(WORK));
+    }
 
     #[test]
     fn edges_on_primary() {

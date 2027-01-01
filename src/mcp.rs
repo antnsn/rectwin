@@ -93,7 +93,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_config",
-            "description": "Show rectwin's settings: the config file path, gap, size cycle and keyboard shortcuts. Fails with the parse error if the config file is invalid, so it doubles as a check after editing the file.",
+            "description": "Show rectwin's settings: the config file path, gap, size cycle, ignored programs and keyboard shortcuts. Fails with the parse error if the config file is invalid, so it doubles as a check after editing the file.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true }
         }
@@ -124,6 +124,17 @@ fn target_window(args: &Value) -> Result<HWND, String> {
             .ok_or_else(|| format!("no window with id {id}; call list_windows for current ids")),
         None => win::foreground().ok_or_else(|| "there is no foreground window".to_string()),
     }
+}
+
+/// Refuse windows of programs on the config's `ignore` list.
+fn check_ignored(config: &config::Config, hwnd: HWND) -> Result<(), String> {
+    let process = win::process_name(hwnd);
+    if config.ignores(&process) {
+        return Err(format!(
+            "\"{process}\" is on the `ignore` list in the rectwin config"
+        ));
+    }
+    Ok(())
 }
 
 fn window_json(w: &win::Window) -> Value {
@@ -182,6 +193,7 @@ fn snap_window(args: &Value) -> Result<Value, String> {
         }
     };
     let (config, _) = config::load()?;
+    check_ignored(&config, hwnd)?;
     let size = config.cycle.first().copied().unwrap_or(Fraction::HALF);
     let changed = ops::apply(hwnd, action, size, config.gap, work).map_err(|e| e.to_string())?;
     let mut result = json!({
@@ -203,6 +215,7 @@ fn move_window(args: &Value) -> Result<Value, String> {
         return Err("`width` and `height` must be at least 1".into());
     }
     let hwnd = target_window(args)?;
+    check_ignored(&config::load()?.0, hwnd)?;
     let target = Rect::new(x, y, x.saturating_add(width), y.saturating_add(height));
     let changed = win::place(hwnd, None, |_, _| target).map_err(|e| e.to_string())?;
     Ok(json!({
@@ -234,6 +247,7 @@ fn get_config() -> Result<Value, String> {
         "path": path.map(|p| p.display().to_string()),
         "create_at": config::default_path().map(|p| p.display().to_string()),
         "gap": config.gap,
+        "ignore": config.ignore,
         "updates": config.updates.name(),
         "cycle": config.cycle.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "keys": keys,

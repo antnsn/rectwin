@@ -87,6 +87,10 @@ gap = 0
 # The sizes a snap shortcut walks through when pressed repeatedly.
 cycle = ["1/2", "2/3", "1/3"]
 
+# Programs rectwin never touches: exe names, with or without ".exe".
+# For example ["wow", "photoshop"].
+ignore = []
+
 # New versions: "auto" installs them, "notify" only tells you, "off" never looks.
 updates = "auto"
 
@@ -106,6 +110,9 @@ updates = "auto"
 "win+alt+a" = "always-on-top"
 ```
 
+- **Ignored programs:** shortcuts do nothing while a window of a program in
+  `ignore` is focused, and the MCP server refuses to move it. The key
+  combination still does not reach the program.
 - **Modifiers:** `win`, `ctrl`, `alt`, `shift` (at least one).
 - **Keys:** `left right up down`, `a`-`z`, `0`-`9`, `f1`-`f24`,
   `numpad0`-`numpad9`, `enter`, `space`, `tab`, `backspace`, `home`, `end`,
@@ -150,7 +157,7 @@ or, for clients configured with JSON:
 | `snap_window` | `action` as in the config (`"left 2/3"`, `"center"`, `"maximize"`, ...), optional `window` id and `monitor` index |
 | `move_window` | Exact `x`, `y`, `width`, `height` for a window |
 | `focus_window` | Bring a window to the front |
-| `get_config` | Config path, gap, cycle and shortcuts; reports the error if the file is invalid |
+| `get_config` | Config path, gap, cycle, ignored programs and shortcuts; reports the error if the file is invalid |
 
 `snap_window` and `move_window` act on the foreground window when `window` is
 left out. Coordinates are physical pixels of the visible window frame. The
@@ -211,6 +218,9 @@ run again, because installed copies only trust the key they were built with.
 
 - Windows of elevated (admin) programs cannot be moved unless rectwin itself
   runs elevated.
+- Games in borderless fullscreen (World of Warcraft's "Windowed (Fullscreen)")
+  are not snapped: they would come back stretched. Switch the game to windowed
+  mode to snap it.
 - Programs that are not DPI aware can end up a pixel or two off on scaled
   displays, because Windows rounds their size to whole logical pixels.
 - The setup exe is not code signed, so SmartScreen warns if it is downloaded

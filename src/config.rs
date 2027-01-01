@@ -1,4 +1,4 @@
-//! The TOML config: gap, size cycle and key bindings.
+//! The TOML config: gap, size cycle, ignored programs and key bindings.
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,10 @@ gap = 0
 
 # The sizes a snap shortcut walks through when pressed repeatedly.
 cycle = ["1/2", "2/3", "1/3"]
+
+# Programs rectwin never touches: exe names, with or without ".exe".
+# For example ["wow", "photoshop"].
+ignore = []
 
 # New versions: "auto" installs them, "notify" only tells you, "off" never looks.
 updates = "auto"
@@ -80,6 +84,8 @@ pub struct Config {
     pub gap: i32,
     pub updates: Updates,
     pub cycle: Vec<Fraction>,
+    /// Programs to leave alone: lower case, without ".exe".
+    pub ignore: Vec<String>,
     /// The index in this list is the hotkey id.
     pub keys: Vec<Hotkey>,
 }
@@ -91,8 +97,15 @@ impl Config {
             gap: 0,
             updates: Updates::Off,
             cycle: Vec::new(),
+            ignore: Vec::new(),
             keys: Vec::new(),
         }
+    }
+
+    /// Whether `process` (an exe name without ".exe") is on the ignore list.
+    pub fn ignores(&self, process: &str) -> bool {
+        let process = process.to_lowercase();
+        self.ignore.contains(&process)
     }
 }
 
@@ -114,6 +127,24 @@ fn parse_cycle(value: &toml::Value) -> Result<Vec<Fraction>, String> {
             item.as_str().and_then(Fraction::parse).ok_or_else(|| {
                 format!("bad size {item} in `cycle` (expected something like \"1/2\")")
             })
+        })
+        .collect()
+}
+
+fn parse_ignore(value: &toml::Value) -> Result<Vec<String>, String> {
+    let list = value
+        .as_array()
+        .ok_or("`ignore` must be a list of program names, like [\"wow\"]")?;
+    list.iter()
+        .map(|item| {
+            let name = item.as_str().unwrap_or_default().trim().to_lowercase();
+            let name = name.strip_suffix(".exe").unwrap_or(&name);
+            if name.is_empty() || name.contains(['/', '\\']) {
+                return Err(format!(
+                    "bad program {item} in `ignore` (expected an exe name like \"wow\", without a path)"
+                ));
+            }
+            Ok(name.to_string())
         })
         .collect()
 }
@@ -145,6 +176,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
     let doc: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let (mut gap, mut cycle, mut keys) = (0, None, None);
     let mut updates = Updates::Auto;
+    let mut ignore = Vec::new();
     for (name, value) in &doc {
         match name.as_str() {
             "gap" => {
@@ -155,6 +187,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
                     as i32;
             }
             "cycle" => cycle = Some(parse_cycle(value)?),
+            "ignore" => ignore = parse_ignore(value)?,
             "updates" => {
                 updates = value
                     .as_str()
@@ -165,7 +198,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "keys" => keys = Some(parse_keys(value)?),
             other => {
                 return Err(format!(
-                    "unknown setting `{other}` (expected gap, cycle, updates or [keys])"
+                    "unknown setting `{other}` (expected gap, cycle, ignore, updates or [keys])"
                 ));
             }
         }
@@ -174,6 +207,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         gap,
         updates,
         cycle: cycle.unwrap_or_else(|| Fraction::CYCLE.to_vec()),
+        ignore,
         // Only reached for user files: the built-in text has a [keys] table.
         keys: keys.unwrap_or_else(|| Config::default().keys),
     })
@@ -272,6 +306,17 @@ mod tests {
     }
 
     #[test]
+    fn ignored_programs() {
+        assert!(Config::default().ignore.is_empty());
+        let cfg = parse("ignore = [\"WoW\", \" Photoshop.EXE \", \"foo.bar\"]").unwrap();
+        assert_eq!(cfg.ignore, ["wow", "photoshop", "foo.bar"]);
+        assert!(cfg.ignores("Wow") && cfg.ignores("photoshop") && cfg.ignores("Foo.Bar"));
+        assert!(!cfg.ignores("WowUp-CF"));
+        // The name of a program that could not be read.
+        assert!(!cfg.ignores(""));
+    }
+
+    #[test]
     fn empty_file_gives_the_defaults() {
         assert_eq!(parse("").unwrap(), Config::default());
         assert_eq!(parse("# only a comment\n").unwrap(), Config::default());
@@ -308,6 +353,10 @@ mod tests {
             ("cycle = []", "at least one size"),
             ("cycle = [\"half\"]", "bad size \"half\""),
             ("cycle = \"1/2\"", "must be a list"),
+            ("ignore = \"wow\"", "must be a list"),
+            ("ignore = [5]", "bad program 5"),
+            ("ignore = [\".exe\"]", "bad program"),
+            ("ignore = ['C:\\Games\\wow.exe']", "without a path"),
             ("keys = 3", "must be a table"),
             ("colour = \"red\"", "unknown setting `colour`"),
             ("[keys]\n\"win+left\" = 5", "must be a string"),
